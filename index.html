@@ -748,11 +748,11 @@ function repoCfg(){ return S.loc === 'site' && legacyCfg() ? legacyCfg() : dataC
 const repoApi = c => `https://api.github.com/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}`;
 const rawUrl = (c, path) => `https://raw.githubusercontent.com/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}/${encodeURIComponent(c.branch)}/${path}`;
 function apiUrl(c){ return `https://api.github.com/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}/contents/${c.path.split('/').map(encodeURIComponent).join('/')}`; }
-function ghHeaders(){ const h = {'Accept':'application/vnd.github+json'}; if (S.token) h.Authorization = 'Bearer ' + S.token; return h; }
-async function ghGet(c){
+function ghHeaders(noAuth){ const h = {'Accept':'application/vnd.github+json'}; if (S.token && !noAuth) h.Authorization = 'Bearer ' + S.token; return h; }
+async function ghGet(c, noAuth){
   c = c || repoCfg();
   if (!c.owner || !c.repo) throw Object.assign(new Error('リポジトリ未設定'), {code:'norepo'});
-  const r = await fetch(apiUrl(c) + '?ref=' + encodeURIComponent(c.branch) + '&_=' + Date.now(), {headers:ghHeaders(), cache:'no-store'});
+  const r = await fetch(apiUrl(c) + '?ref=' + encodeURIComponent(c.branch) + '&_=' + Date.now(), {headers:ghHeaders(noAuth), cache:'no-store'});
   if (r.status === 404) return null;
   if (!r.ok) throw Object.assign(new Error('GitHub ' + r.status), {status:r.status});
   const j = await r.json();
@@ -789,12 +789,27 @@ async function loadBlob(){
   // 3) local preview / other hosting
   if (!loc && !lc) { try { cands.push(await fetchStatic()); loc = 'data'; } catch(e){} }
   S.loc = loc || (lc ? 'site' : 'data');
-  const c = cachedBlob(); if (c) cands.push(c);
-  if (!cands.length) return null;
-  cands.sort((a,b) => String(b.blob.ts||'').localeCompare(String(a.blob.ts||'')));
-  const best = cands[0];
-  if (!best.sha) { const api = cands.find(x => x.sha); if (api) best.sha = api.sha; }
-  return best;
+  // The server copy is the base. This device's own copy (which may hold edits that never reached
+  // the server, e.g. while the token was expired) is kept alongside and merged in openWith().
+  const c = cachedBlob();
+  const server = cands[0] || null;
+  if (!server) return c;            // offline: this device's copy only
+  server.cache = c;
+  return server;
+}
+/* content signature used to tell whether a merge actually changed anything */
+const dataSig = d => JSON.stringify([d.title, d.settings, d.trips, d.cities,
+  d.items.map(i => Object.assign({}, i, { files:(i.files || []).map(f => f.id).sort() }))]);
+/* expired / revoked token: drop this device's own token and pick up the current shared one */
+async function recoverToken(){
+  const before = S.token;
+  if (S.localTok && S.token === S.localTok) await saveToken(null);
+  try {
+    const g = await ghGet(null, true);             // read without credentials (public data repo)
+    if (g) { const st = await readSharedTok(g.blob); if (st) S.sharedTok = st; }
+  } catch(e){}
+  refreshToken();
+  return !!S.token && S.token !== before;
 }
 async function makeBlob(){
   const e = await encObj(S.key, S.data);
@@ -895,12 +910,13 @@ function tokenError(e){
   if (e.status === 403 || e.status === 404) return 'トークンに書き込み権限がありません（Contents: Read and write）';
   return 'GitHubへの保存に失敗しました: ' + e.message;
 }
-async function persist(){
+async function persist(retried){
   if (S.busy) { clearTimeout(S.saveT); S.saveT = setTimeout(persist, 800); return; }
   S.busy = true;
+  let retry = false;
   try {
     if (!S.token) {
-      LS.set('tm_blob', JSON.stringify(await makeBlob()));
+      LS.set('tm_blob', JSON.stringify(await makeBlob())); LS.set('tm_pend', '1');
       S.dirty = false; setSync('local'); return;
     }
     await checkMoved();
@@ -929,7 +945,7 @@ async function persist(){
       try {
         S.sha = await ghPut(blob, g ? g.sha : null);
         S.remoteTs = blob.ts; S.dirty = false; S.oldKey = null; S.oldSalt = null; S.legacyLocal = false;
-        LS.set('tm_blob', JSON.stringify(blob));
+        LS.set('tm_blob', JSON.stringify(blob)); LS.del('tm_pend');
         setSync('ok');
         return;
       } catch(e) {
@@ -938,10 +954,14 @@ async function persist(){
       }
     }
   } catch(e) {
-    setSync('err', '同期エラー'); console.error(e);
-    LS.set('tm_blob', JSON.stringify(await makeBlob()));
-    toast(tokenError(e), 5000);
+    if (e.status === 401 && !retried && await recoverToken()) retry = true;   // someone registered a new shared token
+    else {
+      setSync('err', '同期エラー'); console.error(e);
+      LS.set('tm_blob', JSON.stringify(await makeBlob())); LS.set('tm_pend', '1');
+      toast(tokenError(e), 5000);
+    }
   } finally { S.busy = false; }
+  if (retry) return persist(true);
 }
 async function pull(silent){
   if (!S.key || S.dirty || S.busy) return;
@@ -960,7 +980,9 @@ async function pull(silent){
     const st = await readSharedTok(g.blob);
     if (st !== S.sharedTok) { const had = !!S.token; S.sharedTok = st; refreshToken(); if (!had && S.token) startPolling(); }
     setSync(S.token ? 'ok' : 'local');
-  } catch(e) { /* offline etc. */ }
+  } catch(e) {
+    if (e.status === 401 && await recoverToken()) { startPolling(); setTimeout(() => pull(true), 300); }   /* else: offline etc. */
+  }
 }
 function startPolling(){
   clearInterval(S.pollT);
@@ -1012,19 +1034,34 @@ async function openWith(key, got){
   S.legacyLocal = got.src === 'cache' && !('orderTs' in data);
   S.key = key; S.salt = got.blob.salt; S.iter = got.blob.iter || ITER;
   S.data = normalize(data); S.sha = got.sha; S.remoteTs = got.blob.ts || ''; S.dirty = false;
-  LS.set('tm_blob', JSON.stringify(got.blob));
-  // tokens: this device's own token (optional) + token shared inside the encrypted data
+  // edits kept only on this device (never reached the server) → merge them into the server copy.
+  // Devices that ran the previous version have no 'tm_v2' mark, so their copy is always checked once.
+  const cb = got.cache && got.cache.blob;
+  let merged = false;
+  if (got.src !== 'cache' && cb && cb.salt === got.blob.salt && cb.ts !== got.blob.ts
+      && (LS.get('tm_pend') || !LS.get('tm_v2') || String(cb.ts || '') > String(got.blob.ts || ''))) {
+    try {
+      const mine = normalize(await decObj(key, cb));
+      const m = mergeData(mine, S.data);
+      if (dataSig(m) !== dataSig(S.data)) { S.data = m; merged = true; }
+    } catch(e) { console.error('local merge skipped', e); }
+  }
+  LS.set('tm_v2', '1');
+  // tokens: this device's own token (optional) + token shared inside the encrypted data (server copy first)
   S.localTok = null;
   try {
     const t = JSON.parse(LS.get('tm_tok') || 'null');
     if (t && t.salt === S.salt) S.localTok = (await decObj(S.key, t)).token;
   } catch(e) {}
-  S.sharedTok = await readSharedTok(got.blob);
+  S.sharedTok = (await readSharedTok(got.blob)) || (cb && cb.salt === S.salt ? await readSharedTok(cb) : null);
   refreshToken();
+  if (merged) { LS.set('tm_blob', JSON.stringify(await makeBlob())); LS.set('tm_pend', '1'); S.dirty = true; }
+  else { LS.set('tm_blob', JSON.stringify(got.blob)); if (got.src !== 'cache') LS.del('tm_pend'); }
   $('#lock').classList.add('hidden');
   $('#app').classList.remove('hidden');
   startApp();
-  if (S.token) { setSync('ok'); if (!S.sha) pull(true); } else setSync('local');
+  if (merged) { setSync('saving'); toast('この端末の未同期の変更を反映しています', 3500); setTimeout(persist, 600); }
+  else if (S.token) { setSync('ok'); if (!S.sha) pull(true); } else setSync('local');
   startPolling();
 }
 function relock(msg){
@@ -2533,7 +2570,7 @@ $('#gSave').onclick = async () => {
     }
     refreshToken();
     $('#gToken').value = '';
-    if (S.loc === 'site' && S.token && !toSite) {
+    if (S.loc === 'site' && S.token && !toSite && !(await checkMoved())) {   // already moved by another member → just sync
       const nf = await migrateToDataRepo(msg => { st.textContent = msg; });
       renderLocBox(); startPolling(); setSync('ok');
       st.textContent = `✅ データ用リポジトリへ移しました（添付ファイル ${nf.copied} 個${nf.skipped ? `、見つからず ${nf.skipped} 個` : ''}）。サイト側リポジトリの data.enc.json と files フォルダを削除し、古いトークンも GitHub で Delete してください`;
@@ -2542,7 +2579,7 @@ $('#gSave').onclick = async () => {
     st.textContent = !S.token ? '✅ 接続OK（トークン未登録のため閲覧のみ）'
       : S.sharedTok && !S.localTok ? '✅ 接続OK。共有トークンを保存しました（メンバーは入力不要で編集できます）'
       : '✅ 接続OK。この端末の変更は自動で同期されます';
-    startPolling();
+    startPolling(); renderLocBox();
     if (S.token) { S.data.updatedAt = new Date().toISOString(); S.dirty = true; await persist(); }
   } catch(e) {
     S.token = prev;
